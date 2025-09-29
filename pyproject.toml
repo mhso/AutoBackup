@@ -1,0 +1,25 @@
+[project]
+name = "backup"
+version = "0.1.0"
+description = "Default template for PDM package"
+authors = [
+    {name = "Mikkel Sørensen", email = "m_hooge@hotmail.com"},
+]
+dependencies = [
+    "loguru>=0.7.3",
+    "pytest>=8.3.5",
+    "dropbox>=12.0.2",
+]
+requires-python = "==3.12.*"
+readme = "README.md"
+license = {text = "MIT"}
+
+
+[tool.pdm]
+distribution = false
+
+[tool.pytest.ini_options]
+pythonpath = [
+    "src/backup"
+]
+testpaths = ["tests"]
