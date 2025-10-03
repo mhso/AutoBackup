@@ -1,11 +1,19 @@
-from pathlib import Path
-from dropbox import Dropbox
+from sqlite3 import IntegrityError
+from database import get_connection
 
-from main import copy_file_remote, get_destinations, DROPBOX_TOKEN
+with get_connection() as conn:
+    conn.cursor().execute("CREATE TABLE temp123 (path NVARCHAR(256), destination NVARCHAR(256), change_time REAL NOT NULL, PRIMARY KEY (path, destination))")
 
-test_file_big = "C:/Users/m_hoo/Videos/ArcaneReviewEp3.mp4"
+    query_select = "SELECT path, change_time, destination FROM files"
+    insert_query = "INSERT INTO temp123 (path, destination, change_time) VALUES (?, ?, ?)"
+    for file, destination, change_time in conn.cursor().execute(query_select):
+        try:
+            conn.execute(insert_query, (file, destination, change_time))
+        except IntegrityError:
+            pass
 
-with Dropbox(DROPBOX_TOKEN) as dropbox:
-    file = Path(test_file_big)
-    destination = get_destinations(file)[1]
-    copy_file_remote(file, destination, file.stat().st_size, dropbox)
+    conn.cursor().execute("DROP TABLE files")
+
+    conn.cursor().execute("ALTER TABLE temp123 RENAME TO files")
+    
+    conn.commit()

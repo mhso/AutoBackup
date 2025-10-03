@@ -17,17 +17,20 @@ def create_database(schema_file):
 
 def get_change_time(conn: Connection, file: Path, destination: str):
     filename = file.as_posix()
-    result = conn.execute(f"SELECT change_time FROM files WHERE path=? AND destination=?", (filename, destination)).fetchone()
+    result = conn.execute("SELECT change_time FROM files WHERE path=? AND destination=?", (filename, destination)).fetchone()
     if result:
         return result[0]
 
     return None
 
+def get_all_change_times(conn: Connection):
+    return conn.execute("SELECT path, destination, change_time FROM files")
+
 def save_change_time(conn: Connection, filename: str, destination: str, change_time: float, update=False):
     if update:
-        conn.execute(f"UPDATE files SET change_time=? WHERE path=? AND destination=?", (change_time, filename,  destination))
+        conn.execute("UPDATE files SET change_time=? WHERE path=? AND destination=?", (change_time, filename,  destination))
     else:
-        conn.execute(f"INSERT INTO files (path, destination, change_time) VALUES (?, ?, ?)", (filename,  destination, change_time))
+        conn.execute("INSERT INTO files (path, destination, change_time) VALUES (?, ?, ?)", (filename,  destination, change_time))
 
 if not os.path.exists(DB_NAME):
     create_database(SCHEMA_NAME)

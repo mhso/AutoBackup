@@ -132,6 +132,7 @@ venv.bak/
 secrets.json
 paths*.txt
 database.db
+database.db-journal
 
 # Spyder project settings
 .spyderproject
