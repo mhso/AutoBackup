@@ -48,6 +48,9 @@ class Destination:
     def format_path(self):
         return self.full_path.as_posix() if self.remote else str(self.full_path)
 
+    def copy(self):
+        return Destination(self.name, self.root_folder, self.remote, self.full_path)
+
     def __post_init__(self):
         self.description = f"{self.name} ({self.root_folder})"
 
@@ -61,7 +64,7 @@ STATIC_FILE_TYPES = set(
     ["png", "jpg", "bmp", "gif", "webp", "mkv", "webm", "mp4", "mov", "mpg", "mpeg"]
 )
 IGNORED_FILE_TYPES = set(
-    ["exe", "vfo", "bak", "dll", "jar", "dat", "msi", "sfk", "asx"]
+    ["exe", "vfo", "bak", "dll", "jar", "dat", "msi", "sfk", "asx", "modd", "moff"]
 )
 
 FILE_UNCHANGED = 0
@@ -259,6 +262,8 @@ def _dropbox_safe_filename(path: str):
 
     if filename == "desktop.ini":
         filename = "desktop_ini.ini"
+    elif filename == "Thumbs.db":
+        filename = "Thumbs_db.db"
 
     for c in DROPBOX_INVALID_CHARS:
         if c in filename:
@@ -283,7 +288,7 @@ def get_destinations(path: Path, filter_name: str | None = None) -> List[Destina
     """
     Get the backup paths where the given path should be copied to.
     """
-    destination_list = BACKUP_DESTINATIONS[path.drive]
+    destination_list = [destination.copy() for destination in BACKUP_DESTINATIONS[path.drive]]
     letter = path.drive[0]
     path_without_root = "/".join(path.parts[1:])
 
@@ -318,9 +323,9 @@ def create_missing_directories(root_directories: Set[Path], all_directories: Set
                 remote_directories.append(destination.format_path())
 
     # Create missing local directories
-    for directory in local_directories:
-        if not directory.full_path.exists():
-            os.makedirs(str(directory.format_path()))
+    for destination in local_directories:
+        if not destination.full_path.exists():
+            os.makedirs(str(destination.format_path()))
 
     # Create missing remote directories 
     if remote_directories:
@@ -344,6 +349,10 @@ def find_missing_files(directories: Set[Path], all_files: List[Path], dropbox: D
     # For remote destinations, get all folders recursively in one call
     for drive in BACKUP_DESTINATIONS:
         found_files[drive] = {}
+
+        # Check if we need to search in the given drive or not
+        if not any(f.drive == drive for f in all_files):
+            continue
 
         for destination in BACKUP_DESTINATIONS[drive]:
             if args.destination is not None and destination.name != args.destination:
@@ -720,7 +729,6 @@ if __name__ == "__main__":
             pipes.append(conn_1)
             processes.append(process)
 
-        error = False
         try:
             while processed < num_files:
                 for pipe in multiprocessing.connection.wait(pipes):
@@ -777,7 +785,6 @@ if __name__ == "__main__":
                     print_progress(processed, new_files, changed_files, missing_db_files, num_files, total_size, files_with_errors, skipped_files)
 
         except Exception:
-            error = True
             logger.exception("Exception during copying!")
 
         finally:
