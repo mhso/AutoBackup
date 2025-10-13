@@ -1,3 +1,4 @@
+import asyncio
 from dataclasses import dataclass, field
 import json
 import multiprocessing.connection
@@ -5,6 +6,7 @@ import os
 import shutil
 import math
 import multiprocessing
+import asyncssh
 from loguru import logger
 from argparse import ArgumentParser, Namespace
 from sqlite3 import IntegrityError, OperationalError
@@ -55,10 +57,10 @@ class Destination:
         self.description = f"{self.name} ({self.root_folder})"
 
 BACKUP_DESTINATIONS = {
-    "C:": [Destination("Local", "D:", False), Destination("Dropbox", "/backup_C", True)],
-    "D:": [Destination("Local", "E:", False), Destination("Dropbox", "/backup_D", True)],
-    "E:": [Destination("Local", "C:", False), Destination("Dropbox", "/backup_E", True)],
-    "G:": [Destination("Local", "F:", False), Destination("Dropbox", "/backup_G", True)],
+    "C:": [Destination("local", "D:", False), Destination("dropbox", "/backup_C", True)],
+    "D:": [Destination("local", "E:", False), Destination("dropbox", "/backup_D", True)],
+    "E:": [Destination("local", "C:", False), Destination("dropbox", "/backup_E", True)],
+    "G:": [Destination("local", "F:", False), Destination("dropbox", "/backup_G", True)],
 }
 STATIC_FILE_TYPES = set(
     ["png", "jpg", "bmp", "gif", "webp", "mkv", "webm", "mp4", "mov", "mpg", "mpeg"]
@@ -310,15 +312,15 @@ def get_destinations(path: Path, filter_name: str | None = None) -> List[Destina
 def create_missing_directories(root_directories: Set[Path], all_directories: Set[Path], dropbox: Dropbox, args: Namespace):
     local_directories = []
     remote_directories = []
-    if args.destination is None or args.destination == "Local":
+    if args.destination is None or args.destination == "local":
         for folder in root_directories:
-            destinations = get_destinations(folder, "Local")
+            destinations = get_destinations(folder, "local")
             for destination in destinations:
                 local_directories.append(destination)
 
-    if args.destination is None or args.destination == "Dropbox":
+    if args.destination is None or args.destination == "dropbox":
         for folder in all_directories:
-            destinations = get_destinations(folder, "Dropbox")
+            destinations = get_destinations(folder, "dropbox")
             for destination in destinations:
                 remote_directories.append(destination.format_path())
 
@@ -373,13 +375,13 @@ def find_missing_files(directories: Set[Path], all_files: List[Path], dropbox: D
                         found_files[drive][destination.name].add(path.as_posix())
 
     # For local destinations, go through all directories and find files in each
-    if args.destination is None or destination.name == "Local":
+    if args.destination is None or destination.name == "local":
         for root in directories:
-            destinations = get_destinations(root, "Local")
+            destinations = get_destinations(root, "local")
 
             for destination in destinations:
                 for file in root.glob("*"):
-                    location = get_destinations(file, "Local")[0]
+                    location = get_destinations(file, "local")[0]
                     found_files[root.drive][destination.name].add(location.full_path.as_posix().lower())
 
     all_missing_files = {}
@@ -442,7 +444,7 @@ def process_file(file: Path, change_times: Dict[str, float], files_missing: Dict
         change_status = FILE_UNCHANGED
         for _ in range(5):
             try:
-                change_status = get_file_change_status(new_change_time, change_times.get("Local"), files_missing.get("Local", False))
+                change_status = get_file_change_status(new_change_time, change_times.get("local"), files_missing.get("local", False))
                 break
             except OperationalError as exc:
                 print(exc)
@@ -507,7 +509,7 @@ def get_dropbox_secrets() -> Dict[str, Any]:
         secret_data["access_token"]["expires"] = time() + json_data["expires_in"]
 
         with open("../../secrets.json", "w", encoding="utf-8") as fp:
-            json.dump(secret_data, fp)
+            json.dump(secret_data, fp, indent=4)
 
     return secret_data
 
@@ -568,7 +570,7 @@ def print_progress(processed, num_new, num_changed, num_miss, total_files, sizes
         copied = new + changed + miss
 
         desc = (
-            f"[{destination_name}: {errors} err, copy {copied} ({new} new, "
+            f"[{destination_name.capitalize()}: {errors} err, copy {copied} ({new} new, "
             f"{changed} chng, {miss} miss), {skipped} skip]"
         )
         destination_desc.append(desc)
@@ -578,6 +580,14 @@ def print_progress(processed, num_new, num_changed, num_miss, total_files, sizes
         f"{' - '.join(destination_desc)}...", end="\r"
     )
 
+async def send_logfile():
+    with open("../../secrets.json", "r", encoding="utf-8") as fp:
+        data = json.load(fp)
+
+    password = data["ssh_pass"]
+
+    await asyncssh.scp("../../log.log", "192.168.0.225:/home/mikkel/backup.log", username="mikkel", passphrase=password)
+
 if __name__ == "__main__":
     parser = ArgumentParser()
     parser.add_argument("-nc", "--no-copy", action="store_true", help="Don't copy, only calculate and save file stats.")
@@ -585,11 +595,11 @@ if __name__ == "__main__":
     parser.add_argument("-vf", "--validate-files", action="store_true", help="List files that have not been copied yet.")
     parser.add_argument("-vd", "--validate-database", action="store_true", help="List files that are not present in the database.")
     parser.add_argument("-l", "--list-files", action="store_true", help="List files that would be copied, but don't copy.")
-    parser.add_argument("-d", "--destination", choices=("Local", "Dropbox"), default=None, help="Limit backup of files to either local or to remote destination.")
+    parser.add_argument("-d", "--destination", choices=("local", "dropbox"), default=None, help="Limit backup of files to either local or to remote destination.")
     args = parser.parse_args()
 
     # Setup some simple logging
-    logger.add("../../log.log")
+    logger.add("../../log.log", serialize=True, rotation="10MB")
 
     time_start = time()
 
@@ -799,9 +809,26 @@ if __name__ == "__main__":
     size_fmt = format_size(total_size)
     all_changed_files = sum(files for files in changed_files.values())
     all_new_files = sum(files for files in new_files.values())
-    logger.info(f"Successfully processed {num_files} files, copied {all_changed_files + all_new_files} ({size_fmt}) in {time() - time_start:.2f} seconds.")
+
+    logger.bind(
+        processed_files=processed,
+        total_size=total_size,
+        new_files=new_files,
+        changed_files=changed_files,
+        skipped_files=skipped_files,
+        missing_files=missing_db_files,
+        files_with_errors=files_with_errors,
+    ).info(
+        f"Successfully processed {num_files} files, copied "
+        f"{all_changed_files + all_new_files} ({size_fmt}) in "
+        f"{time() - time_start:.2f} seconds."
+    )
+
     for destination in files_with_errors:
         if files_with_errors[destination]:
-            logger.warning(f"The following {len(files_with_errors[destination])} files could not be copied for destination '{destination}':")
+            print(f"The following {len(files_with_errors[destination])} files could not be copied for destination '{destination.capitalize()}':")
             for file in files_with_errors[destination]:
                 print("-", file)
+
+    # Send log file to server so we can track backup status
+    asyncio.run(send_logfile())

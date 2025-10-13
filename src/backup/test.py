@@ -1,19 +1,14 @@
-from sqlite3 import IntegrityError
-from database import get_connection
+import os
+import asyncio
+import asyncssh
+import json
 
-with get_connection() as conn:
-    conn.cursor().execute("CREATE TABLE temp123 (path NVARCHAR(256), destination NVARCHAR(256), change_time REAL NOT NULL, PRIMARY KEY (path, destination))")
+with open("../../secrets.json", "r", encoding="utf-8") as fp:
+    data = json.load(fp)
 
-    query_select = "SELECT path, change_time, destination FROM files"
-    insert_query = "INSERT INTO temp123 (path, destination, change_time) VALUES (?, ?, ?)"
-    for file, destination, change_time in conn.cursor().execute(query_select):
-        try:
-            conn.execute(insert_query, (file, destination, change_time))
-        except IntegrityError:
-            pass
+password = data["ssh_pass"]
 
-    conn.cursor().execute("DROP TABLE files")
+async def run():
+    await asyncssh.scp("../../log.log", "192.168.0.225:/home/mikkel/backup.log", username="mikkel", passphrase=password)
 
-    conn.cursor().execute("ALTER TABLE temp123 RENAME TO files")
-    
-    conn.commit()
+asyncio.run(run())
