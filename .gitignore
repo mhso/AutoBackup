@@ -133,6 +133,7 @@ secrets.json
 paths*.txt
 database.db
 database.db-journal
+latest_backup.json
 
 # Spyder project settings
 .spyderproject

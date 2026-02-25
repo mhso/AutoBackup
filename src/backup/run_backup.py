@@ -1,21 +1,18 @@
-import asyncio
 import json
 import multiprocessing.connection
 import os
 import shutil
 import math
 import multiprocessing
-import asyncssh
-from dataclasses import dataclass, field
+from hashlib import sha256
+from dataclasses import dataclass
 from subprocess import Popen, PIPE
-from sys import platform
 from loguru import logger
 from argparse import ArgumentParser, Namespace
 from sqlite3 import IntegrityError, OperationalError
 from time import sleep, time
 from pathlib import Path
-from typing import Any, Dict, List, Set, Tuple
-from datetime import datetime
+from typing import Dict, List, Set, Tuple
 
 from dropbox import Dropbox
 from dropbox.exceptions import ApiError
@@ -28,11 +25,10 @@ from dropbox.files import (
     CreateFolderBatchLaunch,
     CreateFolderBatchJobStatus,
     GetMetadataError,
-    ListFolderResult,
     CommitInfo,
 )
 import requests
-
+from common import Destination, get_destinations, create_dropbox_client, find_missing_files
 from database import get_connection, get_all_change_times, save_change_time
 
 @dataclass
@@ -41,35 +37,17 @@ class Rule:
     only_files: bool = False
     only_folders: bool = False
 
-@dataclass
-class Destination:
-    name: str
-    root_folder: str
-    remote: bool
-    description: str = field(default_factory=str, init=False)
-    full_path: Path | None = None
-
-    def format_path(self):
-        return self.full_path.as_posix() if self.remote else str(self.full_path)
-
-    def copy(self):
-        return Destination(self.name, self.root_folder, self.remote, self.full_path)
-
-    def __post_init__(self):
-        self.description = f"{self.name} ({self.root_folder})"
-
-BACKUP_DESTINATIONS = {
-    "/mnt/c": [Destination("local", "/mnt/d", False), Destination("dropbox", "/backup_C", True)],
-    "/mnt/d": [Destination("local", "/mnt/e", False), Destination("dropbox", "/backup_D", True)],
-    "/mnt/e": [Destination("local", "/mnt/c", False), Destination("dropbox", "/backup_E", True)],
-    "/mnt/g": [Destination("local", "/mnt/f", False), Destination("dropbox", "/backup_G", True)],
-}
 STATIC_FILE_TYPES = set(
     ["png", "jpg", "bmp", "gif", "webp", "mkv", "webm", "mp4", "mov", "mpg", "mpeg", "dem"]
 )
 IGNORED_FILE_TYPES = set(
     ["exe", "vfo", "bak", "dll", "jar", "dat", "msi", "sfk", "asx", "modd", "moff", "iso"]
 )
+IGNORED_FOLDERS = set(
+    [".venv", "venv", "node_modules", ".git", "__pycache__", ".pytest_cache"]
+)
+
+BACKUP_COOLDOWN_SECS = 60 * 20 # Run at most once every 20 minutes
 
 FILE_UNCHANGED = 0
 FILE_MISSING_AT_DESTINATION = 1
@@ -85,7 +63,6 @@ DENY_RULES: Dict[Path, Rule] = {}
 
 DROPBOX_MAX_BYTES = 1024 * 1024 * 150
 DROPBOX_CHUNK_SIZE = 1024 * 1024 * 25
-DROPBOX_INVALID_CHARS = ["/", "\\", ">", "<", ":", "|", "?", "*", "~"]
 
 def explode_path(path: Path):
     path_parts = [path]
@@ -244,7 +221,7 @@ def get_files_to_copy(element: Path) -> List[Path]:
     except OSError:
         return []
 
-    if element.name in (".venv", "venv", ".git", "__pycache__", ".pytest_cache"):
+    if element.name in IGNORED_FOLDERS:
         return []
 
     children = list(element.glob("*"))
@@ -259,70 +236,6 @@ def get_files_to_copy(element: Path) -> List[Path]:
         files.extend(get_files_to_copy(child))
 
     return files
-
-def _dropbox_safe_filename(path: str):
-    dirname = os.path.dirname(path)
-    filename = os.path.basename(path)
-
-    if filename == "desktop.ini":
-        filename = "desktop_ini.ini"
-    elif filename == "Thumbs.db":
-        filename = "Thumbs_db.db"
-
-    for c in DROPBOX_INVALID_CHARS:
-        if c in filename:
-            filename = filename.replace(c, "")
-
-    split = filename.split(".")
-    if len(split) == 1:
-        return f"{dirname}/{filename}"
-
-    if len(split) > 2:
-        return dirname + "/" + "_".join(split[:-1]) + split[-1]
-
-    if split[0] == "" or split[1] == "":
-        if split[0] == "":
-            return f"{dirname}/{split[1]}"
-        else:
-            return f"{dirname}/{split[0]}"
-
-    return f"{dirname}/{filename}"
-
-def get_drive(path: Path):
-    if platform == "linux":
-        return f"/{path.parts[1]}/{path.parts[2]}"
-
-    return path.drive
-
-def get_drive_name(path: Path):
-    if platform == "linux":
-        return path.parts[2]
-
-    return path.drive[0]
-
-def get_destinations(path: Path, filter_name: str | None = None) -> List[Destination]:
-    """
-    Get the backup paths where the given path should be copied to.
-    """
-    drive = get_drive(path)
-    destination_list = [destination.copy() for destination in BACKUP_DESTINATIONS[drive]]
-    letter = get_drive_name(path)
-    path_without_root = path.as_posix().removeprefix(f"{drive}/")
-
-    destinations = []
-    for destination in destination_list:
-        if filter_name and destination.name != filter_name:
-            continue
-
-        if destination.remote:
-            file_path = _dropbox_safe_filename(path_without_root)
-        else:
-            file_path = f"backup_{letter}/{path_without_root}"
-
-        destination.full_path = Path(f"{destination.root_folder}/{file_path}")
-        destinations.append(destination)
-
-    return destinations
 
 def create_missing_directories(root_directories: Set[Path], all_directories: Set[Path], dropbox: Dropbox, args: Namespace):
     local_directories = []
@@ -359,57 +272,6 @@ def create_missing_directories(root_directories: Set[Path], all_directories: Set
         except ApiError as exc:
             if not isinstance(exc.error, CreateFolderError):
                 raise exc
-
-def find_missing_files(directories: Set[Path], all_files: List[Path], dropbox: Dropbox, args: Namespace):
-    found_files = {}
-
-    # For remote destinations, get all folders recursively in one call
-    for drive in BACKUP_DESTINATIONS:
-        found_files[drive] = {}
-
-        # Check if we need to search in the given drive or not
-        if not any(get_drive(f) == drive for f in all_files):
-            continue
-
-        for destination in BACKUP_DESTINATIONS[drive]:
-            if args.destination is not None and destination.name != args.destination:
-                continue
-
-            found_files[drive][destination.name] = set()
-
-            if destination.remote:
-                result: ListFolderResult = dropbox.files_list_folder(destination.root_folder, recursive=True)
-                for entry in result.entries:
-                    path = Path(entry.path_lower)
-                    found_files[drive][destination.name].add(path.as_posix())
-
-                while result.has_more:
-                    result: ListFolderResult = dropbox.files_list_folder_continue(result.cursor)
-                    for entry in result.entries:
-                        path = Path(entry.path_lower)
-                        found_files[drive][destination.name].add(path.as_posix())
-
-    # For local destinations, go through all directories and find files in each
-    if args.destination is None or destination.name == "local":
-        for root in directories:
-            destinations = get_destinations(root, "local")
-
-            for destination in destinations:
-                for file in root.glob("*"):
-                    location = get_destinations(file, "local")[0]
-                    found_files[get_drive(root)][destination.name].add(location.full_path.as_posix().lower())
-
-    all_missing_files = {}
-    for file in all_files:
-        all_missing_files[file] = {}
-        file_destinations = get_destinations(file, args.destination)
-        for destination in file_destinations:
-            if destination.full_path.as_posix().lower() in found_files[get_drive(file)][destination.name]:
-                all_missing_files[file][destination.name] = False
-            else:
-                all_missing_files[file][destination.name] = True
-
-    return all_missing_files
 
 def _copy_file_in_chunks(file: Path, destination: Destination, file_size: int, dropbox: Dropbox):
     logger.debug(f"Starting upload of {file}")
@@ -449,7 +311,12 @@ def copy_file_locally(file: Path, destination: Destination):
 
 def process_file(file: Path, change_times: Dict[str, float], files_missing: Dict[str, bool], dropbox: Dropbox, args: Namespace):
     destinations = get_destinations(file, args.destination)
-    file_stat = file.stat()
+
+    try:
+        file_stat = file.stat()
+    except (FileNotFoundError, PermissionError):
+        return None, None, [None for _ in destinations], destinations
+
     file_size = file_stat.st_size
     new_change_time = file_stat.st_mtime
 
@@ -492,6 +359,8 @@ def process_file(file: Path, change_times: Dict[str, float], files_missing: Dict
             except ApiError as exc:
                 print(f"APIError for {file.as_posix()}: {exc}")
                 break
+            except PermissionError:
+                break
             except (OSError, OperationalError) as exc:
                 print(exc)
                 sleep(0.5)
@@ -500,51 +369,6 @@ def process_file(file: Path, change_times: Dict[str, float], files_missing: Dict
             change_statuses.append(None)
 
     return new_change_time, file_size, change_statuses, destinations
-
-def get_dropbox_secrets() -> Dict[str, Any]:
-    with open("../../secrets.json", "r", encoding="utf-8") as fp:
-        secret_data = json.load(fp)
-
-    # Get a fresh access token, if the current token expires soon
-    if secret_data["access_token"]["expires"] < time():
-        print("Dropbox Authorization Token expired, fetching new one...")
-        url = "https://api.dropbox.com/oauth2/token"
-        data = {
-            "refresh_token": secret_data["refresh_token"],
-            "grant_type": "refresh_token",
-            "client_id": secret_data["app_key"],
-            "client_secret": secret_data["app_secret"],
-        }
-        headers = {"Content-Type": "application/x-www-form-urlencoded"}
-    
-        response = requests.post(url, data=data, headers=headers)
-        json_data = response.json()
-
-        secret_data["access_token"]["token"] = json_data["access_token"]
-        secret_data["access_token"]["expires"] = time() + json_data["expires_in"]
-
-        with open("../../secrets.json", "w", encoding="utf-8") as fp:
-            json.dump(secret_data, fp, indent=4)
-
-    return secret_data
-
-def create_dropbox_client(timeout: int = 100):
-    secrets_data = get_dropbox_secrets()
-
-    token = secrets_data["access_token"]["token"]
-    token_expires = datetime.fromtimestamp(secrets_data["access_token"]["expires"])
-    refresh_token = secrets_data["refresh_token"]
-    app_key = secrets_data["app_key"]
-    app_secret = secrets_data["app_secret"]
-
-    return Dropbox(
-        token,
-        timeout=timeout,
-        oauth2_access_token_expiration=token_expires,
-        oauth2_refresh_token=refresh_token,
-        app_key=app_key,
-        app_secret=app_secret,
-    )
 
 def worker_func(pipe: multiprocessing.connection.Connection, args: Namespace):
     with create_dropbox_client(5000) as dropbox:
@@ -567,6 +391,9 @@ def format_size(size_bytes: int):
         if size_fmt > 1024:
             size_fmt /= 1024
             unit = "GB"
+            if size_fmt > 1024:
+                size_fmt /= 1024
+                unit = "TB"
 
     return f"{size_fmt:.2f} {unit}"
 
@@ -595,13 +422,19 @@ def print_progress(processed, num_new, num_changed, num_miss, total_files, sizes
         f"{' - '.join(destination_desc)}...", end="\r"
     )
 
-async def send_logfile():
+def send_backup_log(data):
     with open("../../secrets.json", "r", encoding="utf-8") as fp:
-        data = json.load(fp)
+        secrets = json.load(fp)
 
-    password = data["ssh_pass"]
+    password = sha256(secrets["pulse_pass"].encode()).hexdigest()
+    url = "https://mhooge.com/pulse/upload"
+    json_data = {
+        "password": password,
+        "source_id": "backup",
+        "data": data,
+    }
 
-    await asyncssh.scp("../../log.log", "192.168.0.225:/home/mikkel/backup.log", username="mikkel", passphrase=password)
+    requests.post(url, json=json_data)
 
 def is_backup_running():
     command = r"pgrep python -a | grep -P '.+backup\/\.venv\/bin\/python main\.py' | awk '{ print $1 }'"
@@ -621,6 +454,59 @@ def is_backup_running():
             return False
 
     return False
+
+def backup_run_recently():
+    with open("../../latest_backup.json", "r", encoding="utf-8") as fp:
+        return time() - json.load(fp)["timestamp"] < BACKUP_COOLDOWN_SECS 
+
+def list_files(files):
+    for path in files:
+        print(path)
+
+    print("=" * 20, "Allow rules", "=" * 20)
+    for path in ALLOW_RULES:
+        print(f"{path}: {ALLOW_RULES[path]}")
+
+    print("=" * 20, "Deny rules", "=" * 20)
+    for path in DENY_RULES:
+        print(f"{path}: {DENY_RULES[path]}")
+
+def validate_copied_files(unique_dirs, files, args):
+    with create_dropbox_client() as dropbox:
+        missing_files = find_missing_files(unique_dirs, files, dropbox, args)
+
+    present_by_destination = {}
+    for file in missing_files:
+        for destination in missing_files[file]:
+            if destination not in present_by_destination:
+                present_by_destination[destination] = []
+
+            if missing_files[file][destination]:
+                present_by_destination[destination].append(file)
+
+    for destination in present_by_destination:
+        print(f"===== Destination: '{destination}' =====")
+        print(len(present_by_destination[destination]), "missing files")
+        if len(present_by_destination[destination]) < 50:
+            for file in present_by_destination[destination]:
+                print("-", file.as_posix())
+
+def validate_database_entries(files_to_copy, file_change_times):
+    present_by_destination = {}
+    for file in file_change_times:
+        for destination in file_change_times[file]:
+            if destination not in present_by_destination:
+                present_by_destination[destination] = set()
+
+            present_by_destination[destination].add(file)
+
+    for destination in present_by_destination:
+        missing = files_to_copy.difference(present_by_destination[destination])
+        print(f"===== Destination: '{destination}' =====")
+        print(len(missing), "missing files")
+        if len(missing) < 50:
+            for file in missing:
+                print("-", file.as_posix())
 
 if __name__ == "__main__":
     parser = ArgumentParser()
@@ -645,8 +531,8 @@ if __name__ == "__main__":
             argument_set = True
             break
 
-    if not argument_set and is_backup_running():
-        print("Backup is already running, exiting...")
+    if not argument_set and (is_backup_running() or backup_run_recently()):
+        print("Backup is already running or was run recently, exiting...")
         exit(0)
 
     # Setup some simple logging
@@ -689,17 +575,7 @@ if __name__ == "__main__":
     files_to_copy_sorted = sorted(files_to_copy, key=lambda f: f.as_posix(), reverse=True)
 
     if args.list_files:
-        for path in unique_dirs_sorted:
-            print(path)
-
-        print("=" * 20, "Allow rules", "=" * 20)
-        for path in ALLOW_RULES:
-            print(f"{path}: {ALLOW_RULES[path]}")
-
-        print("=" * 20, "Deny rules", "=" * 20)
-        for path in DENY_RULES:
-            print(f"{path}: {DENY_RULES[path]}")
-
+        list_files(unique_dirs_sorted)
         exit(0)
 
     # Copy all the files
@@ -711,25 +587,7 @@ if __name__ == "__main__":
     print(f"Found {num_files} total files")
 
     if args.validate_files:
-        with create_dropbox_client() as dropbox:
-            missing_files = find_missing_files(unique_dirs, files_to_copy_sorted, dropbox, args)
-
-        present_by_destination = {}
-        for file in missing_files:
-            for destination in missing_files[file]:
-                if destination not in present_by_destination:
-                    present_by_destination[destination] = []
-
-                if missing_files[file][destination]:
-                    present_by_destination[destination].append(file)
-
-        for destination in present_by_destination:
-            print(f"===== Destination: '{destination}' =====")
-            print(len(present_by_destination[destination]), "missing files")
-            if len(present_by_destination[destination]) < 50:
-                for file in present_by_destination[destination]:
-                    print("-", file.as_posix())
-
+        validate_copied_files(unique_dirs, files_to_copy_sorted, args)
         exit(0)
 
     print_debug("Fetching old change times for all files from database...")
@@ -745,22 +603,7 @@ if __name__ == "__main__":
                 file_change_times[path][destination] = change_time
 
         if args.validate_database:
-            present_by_destination = {}
-            for file in file_change_times:
-                for destination in file_change_times[file]:
-                    if destination not in present_by_destination:
-                        present_by_destination[destination] = set()
-    
-                    present_by_destination[destination].add(file)
-
-            for destination in present_by_destination:
-                missing = files_to_copy.difference(present_by_destination[destination])
-                print(f"===== Destination: '{destination}' =====")
-                print(len(missing), "missing files")
-                if len(missing) < 50:
-                    for file in missing:
-                        print("-", file.as_posix())
-
+            validate_database_entries(files_to_copy, file_change_times)
             exit(0)
 
         # Create any missing directories at the destinations
@@ -770,9 +613,13 @@ if __name__ == "__main__":
             print_debug("Finding missing files...")
             missing_files = find_missing_files(unique_dirs, files_to_copy_sorted, dropbox, args)
 
-        files_with_errors = {}
+        data = {"timestamp": time()}
+        with open("../../latest_backup.json", "w", encoding="utf-8") as fp:
+            json.dump(data, fp)
+
         processed = 0
         total_size = 0
+        files_with_errors = {}
         skipped_files = {}
         changed_files = {}
         missing_db_files = {}
@@ -799,7 +646,8 @@ if __name__ == "__main__":
                     filename = file.as_posix()
 
                     processed += 1
-                    total_size += file_size
+                    if file_size:
+                        total_size += file_size
 
                     for status, destination in zip(statuses, destinations):
                         if destination.name not in files_with_errors:
@@ -875,8 +723,8 @@ if __name__ == "__main__":
         missing_files=missing_db_files,
         files_with_errors=files_with_errors,
     ).info(
-        f"Successfully processed {num_files} files, copied "
-        f"{all_changed_files + all_new_files} ({size_fmt}) in "
+        f"Successfully processed {num_files} files ({size_fmt}), "
+        f"copied {all_changed_files + all_new_files} in "
         f"{time() - time_start:.2f} seconds."
     )
 
@@ -886,5 +734,22 @@ if __name__ == "__main__":
             for file in files_with_errors[destination]:
                 print("-", file)
 
+    destinations = set(list(new_files) + list(changed_files) + list(skipped_files) + list(files_with_errors) + list(missing_db_files))
+
     # Send log file to server so we can track backup status
-    asyncio.run(send_logfile())
+    log_data = [
+        {
+            "destination": destination,
+            "timestamp": time(),
+            "processed": processed,
+            "total_size": total_size,
+            "new": new_files.get(destination, 0),
+            "changed": changed_files.get(destination, 0),
+            "skipped": skipped_files.get(destination, 0),
+            "missing": missing_db_files.get(destination, 0),
+            "num_errors": len(files_with_errors.get(destination, [])),
+            "errors": files_with_errors.get(destination, []),
+        }
+        for destination in destinations
+    ]
+    send_backup_log(log_data)
