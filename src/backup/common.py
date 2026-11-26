@@ -30,8 +30,8 @@ class Destination:
         self.description = f"{self.name} ({self.root_folder})"
 
 BACKUP_DESTINATIONS = {
-    "/mnt/c": [Destination("local", "/mnt/d", False), Destination("dropbox", "/backup_C", True)],
-    "/mnt/d": [Destination("local", "/mnt/e", False), Destination("dropbox", "/backup_D", True)],
+    "/mnt/c": [Destination("local", "/mnt/h", False), Destination("dropbox", "/backup_C", True)],
+    "/mnt/h": [Destination("local", "/mnt/e", False), Destination("dropbox", "/backup_D", True)],
     "/mnt/e": [Destination("local", "/mnt/c", False), Destination("dropbox", "/backup_E", True)],
     "/mnt/g": [Destination("local", "/mnt/f", False), Destination("dropbox", "/backup_G", True)],
     "/": [Destination("local", "/mnt/e", False), Destination("dropbox", "/backup_linux", True)],

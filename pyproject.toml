@@ -1,10 +1,7 @@
 [project]
 name = "backup"
-version = "0.1.0"
-description = "Default template for PDM package"
-authors = [
-    {name = "Mikkel Sørensen", email = "m_hooge@hotmail.com"},
-]
+version = "1.0.0"
+description = "Simple homecooked backup utility"
 dependencies = [
     "loguru>=0.7.3",
     "pytest>=8.3.5",
@@ -12,13 +9,9 @@ dependencies = [
     "bcrypt>=5.0.0",
     "requests>=2.32.5",
 ]
-requires-python = "==3.12.*"
+requires-python = ">=3.10"
 readme = "README.md"
 license = {text = "MIT"}
-
-
-[tool.pdm]
-distribution = false
 
 [tool.pytest.ini_options]
 pythonpath = [

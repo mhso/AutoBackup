@@ -28,7 +28,7 @@ from dropbox.files import (
     CommitInfo,
 )
 import requests
-from common import Destination, get_destinations, create_dropbox_client, find_missing_files
+from common import BACKUP_DESTINATIONS, Destination, get_destinations, create_dropbox_client, find_missing_files
 from database import get_connection, get_all_change_times, save_change_time
 
 @dataclass
@@ -211,6 +211,16 @@ def has_element_changed(source: Path, change_time: float, old_change_time: float
 
     return bool(status), status
 
+def is_backup_folder(folder: Path):
+    if not folder.is_dir():
+        return False
+
+    for drive in BACKUP_DESTINATIONS:
+        if folder.as_posix().startswith(f"{drive}/backup_"):
+            return True
+
+    return False
+
 def get_files_to_copy(element: Path) -> List[Path]:
     try:
         if element.is_file():
@@ -221,7 +231,7 @@ def get_files_to_copy(element: Path) -> List[Path]:
     except OSError:
         return []
 
-    if element.name in IGNORED_FOLDERS:
+    if element.name in IGNORED_FOLDERS or is_backup_folder(element):
         return []
 
     children = list(element.glob("*"))
